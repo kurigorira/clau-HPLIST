@@ -1,0 +1,280 @@
+"""CLI エントリーポイント。
+
+サブコマンド:
+  discover-urls   施設一覧から HP URL を探索して DB に保存
+  fetch           URL から HTML を取得して DB に保存 (キャッシュ)
+  extract         HTML を Claude API で解析して担当医を抽出
+  export          DB の抽出結果を Excel に出力
+  run             discover-urls → fetch → extract → export を一括実行
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import sys
+from pathlib import Path
+
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+
+def _get_anthropic():
+    import anthropic
+    key = os.getenv("ANTHROPIC_API_KEY", "")
+    if not key:
+        sys.exit("ANTHROPIC_API_KEY が設定されていません。.env を確認してください。")
+    return anthropic.Anthropic(api_key=key)
+
+
+async def _discover_urls(facilities, cache, limit: int | None):
+    from .url_finder import find_url
+
+    async with httpx.AsyncClient() as client:
+        todo = [f for f in facilities if not cache.get_facility_url(f.id)[0]]
+        if limit:
+            todo = todo[:limit]
+        log.info(f"URL 探索: {len(todo)} 施設")
+        for i, f in enumerate(todo, 1):
+            url, conf = await find_url(f, client)
+            f.url = url
+            f.url_confidence = conf
+            cache.save_facility_url(f)
+            status = url or "見つからず"
+            log.info(f"[{i}/{len(todo)}] {f.name} → {status} ({conf})")
+
+
+async def _fetch_pages(facilities, cache, limit: int | None):
+    from .fetcher import fetch_doctor_pages
+
+    async with httpx.AsyncClient() as client:
+        todo = [f for f in facilities if f.url]
+        if limit:
+            todo = todo[:limit]
+        log.info(f"ページ取得: {len(todo)} 施設")
+        for i, f in enumerate(todo, 1):
+            pages = await fetch_doctor_pages(f.url, client)
+            for url, html in pages:
+                cache.save_page(f.id, url, html)
+            log.info(f"[{i}/{len(todo)}] {f.name}: {len(pages)} ページ取得")
+
+
+def _extract_all(facilities, cache, limit: int | None):
+    from .extractor import extract_from_pages
+
+    client = _get_anthropic()
+    fac_map = {f.id: f for f in facilities}
+    todo = [f for f in facilities if f.url and not cache.get_extraction(f.id)]
+    if limit:
+        todo = todo[:limit]
+    log.info(f"抽出: {len(todo)} 施設")
+
+    for i, f in enumerate(todo, 1):
+        rows = cache._conn.execute(
+            "SELECT url, html_hash FROM pages WHERE facility_id=?", (f.id,)
+        ).fetchall()
+        if not rows:
+            log.warning(f"[{i}/{len(todo)}] {f.name}: ページデータなし")
+            continue
+
+        # HTML を再フェッチせず、cache から html_hash だけ持っているので
+        # 実際の HTML は再取得が必要。ここでは簡易的にキャッシュから呼ぶ。
+        pages: list[tuple[str, str]] = []
+        for url, _ in rows:
+            try:
+                html = asyncio.get_event_loop().run_until_complete(
+                    _fetch_single(url)
+                )
+                if html:
+                    pages.append((url, html))
+            except Exception:
+                pass
+
+        result = extract_from_pages(f, pages, client)
+        cache.save_extraction(result)
+        log.info(
+            f"[{i}/{len(todo)}] {f.name}: {len(result.doctors)} 医師 ({result.confidence})"
+        )
+
+
+async def _fetch_single(url: str) -> str | None:
+    from .fetcher import fetch_page
+    async with httpx.AsyncClient() as client:
+        return await fetch_page(url, client)
+
+
+def cmd_discover_urls(args):
+    from .loader import load_directory
+    from .cache import Cache
+
+    cache = Cache(args.db)
+    facilities = load_directory(args.input)
+    log.info(f"{len(facilities)} 施設を読み込みました")
+    asyncio.run(_discover_urls(facilities, cache, args.limit))
+    cache.close()
+
+
+def cmd_fetch(args):
+    from .loader import load_directory
+    from .cache import Cache
+
+    cache = Cache(args.db)
+    facilities = load_directory(args.input)
+    for f in facilities:
+        url, conf = cache.get_facility_url(f.id)
+        f.url = url
+        f.url_confidence = conf
+    asyncio.run(_fetch_pages(facilities, cache, args.limit))
+    cache.close()
+
+
+def cmd_extract(args):
+    from .loader import load_directory
+    from .cache import Cache
+
+    cache = Cache(args.db)
+    facilities = load_directory(args.input)
+    for f in facilities:
+        url, conf = cache.get_facility_url(f.id)
+        f.url = url
+        f.url_confidence = conf
+    _extract_all(facilities, cache, args.limit)
+    cache.close()
+
+
+def cmd_export(args):
+    from .loader import load_directory
+    from .cache import Cache
+    from .writer import write_excel
+
+    cache = Cache(args.db)
+    facilities = load_directory(args.input)
+    for f in facilities:
+        url, conf = cache.get_facility_url(f.id)
+        f.url = url
+        f.url_confidence = conf
+    fac_map = {f.id: f for f in facilities}
+
+    results = cache.all_extractions()
+    output = args.output
+    write_excel(results, fac_map, output)
+    log.info(f"Excel 出力完了: {output}  ({len(results)} 施設)")
+    cache.close()
+
+
+async def _run_all(args):
+    from .loader import load_directory
+    from .cache import Cache
+    from .extractor import extract_from_pages
+    from .fetcher import fetch_doctor_pages
+    from .url_finder import find_url
+    from .writer import write_excel
+
+    cache = Cache(args.db)
+    facilities = load_directory(args.input)
+    log.info(f"{len(facilities)} 施設を読み込みました")
+
+    if args.limit:
+        facilities = facilities[: args.limit]
+
+    # 1. URL 探索
+    await _discover_urls(facilities, cache, None)
+    for f in facilities:
+        url, conf = cache.get_facility_url(f.id)
+        f.url = url
+        f.url_confidence = conf
+
+    # 2. フェッチ
+    async with httpx.AsyncClient() as client:
+        sem = asyncio.Semaphore(5)
+
+        async def fetch_and_cache(f):
+            if not f.url:
+                return
+            async with sem:
+                pages = await fetch_doctor_pages(f.url, client)
+                for url, html in pages:
+                    cache.save_page(f.id, url, html)
+
+        await asyncio.gather(*[fetch_and_cache(f) for f in facilities])
+
+    # 3. 抽出
+    anthropic_client = _get_anthropic()
+    for i, f in enumerate(facilities, 1):
+        if not f.url:
+            continue
+        if cache.get_extraction(f.id):
+            continue
+        rows = cache._conn.execute(
+            "SELECT url FROM pages WHERE facility_id=?", (f.id,)
+        ).fetchall()
+        pages = []
+        async with httpx.AsyncClient() as client:
+            for (url,) in rows:
+                html = await fetch_page_cached(url, client)
+                if html:
+                    pages.append((url, html))
+        result = extract_from_pages(f, pages, anthropic_client)
+        cache.save_extraction(result)
+        log.info(f"[{i}/{len(facilities)}] {f.name}: {len(result.doctors)} 医師")
+
+    # 4. 出力
+    fac_map = {f.id: f for f in facilities}
+    results = cache.all_extractions()
+    write_excel(results, fac_map, args.output)
+    log.info(f"完了: {args.output}")
+    cache.close()
+
+
+async def fetch_page_cached(url: str, client: httpx.AsyncClient):
+    from .fetcher import fetch_page
+    return await fetch_page(url, client)
+
+
+def cmd_run(args):
+    asyncio.run(_run_all(args))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="hplist",
+        description="長崎県医療機関 担当医師スクレイピングツール",
+    )
+    parser.add_argument("--input", type=Path, default=Path("data"), metavar="DIR",
+                        help="XLS/XLSX が入ったディレクトリ (デフォルト: data/)")
+    parser.add_argument("--db", type=Path, default=Path("hplist.db"), metavar="FILE",
+                        help="SQLite キャッシュ DB (デフォルト: hplist.db)")
+    parser.add_argument("--output", type=Path, default=Path("out/doctors_nagasaki.xlsx"),
+                        metavar="FILE", help="出力 Excel ファイル")
+    parser.add_argument("--limit", type=int, default=None, metavar="N",
+                        help="処理施設数の上限 (テスト用)")
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("discover-urls", help="HP URL を自動探索")
+    sub.add_parser("fetch", help="HP ページを取得")
+    sub.add_parser("extract", help="Claude API で担当医を抽出")
+    sub.add_parser("export", help="抽出結果を Excel に出力")
+    sub.add_parser("run", help="全ステップを一括実行")
+
+    args = parser.parse_args()
+    {
+        "discover-urls": cmd_discover_urls,
+        "fetch": cmd_fetch,
+        "extract": cmd_extract,
+        "export": cmd_export,
+        "run": cmd_run,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
