@@ -1,0 +1,57 @@
+name: 担当医スクレイピング
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "処理施設数の上限 (空欄=全件)"
+        required: false
+        default: ""
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360   # 最大6時間
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: 依存パッケージのインストール
+        run: |
+          pip install -e ".[dev]"
+          playwright install chromium --with-deps
+
+      # キャッシュ DB を前回実行から引き継ぐ (差分のみ処理)
+      - name: キャッシュ DB を復元
+        uses: actions/cache@v4
+        with:
+          path: hplist.db
+          key: hplist-db-${{ github.run_id }}
+          restore-keys: |
+            hplist-db-
+
+      - name: 担当医スクレイピング実行
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GOOGLE_CSE_ID: ${{ secrets.GOOGLE_CSE_ID }}
+          BING_SUBSCRIPTION_KEY: ${{ secrets.BING_SUBSCRIPTION_KEY }}
+        run: |
+          LIMIT_ARG=""
+          if [ -n "${{ github.event.inputs.limit }}" ]; then
+            LIMIT_ARG="--limit ${{ github.event.inputs.limit }}"
+          fi
+          python -m hplist run --input data/ --output out/doctors_nagasaki.xlsx $LIMIT_ARG
+
+      - name: Excel を Artifact としてアップロード
+        uses: actions/upload-artifact@v4
+        if: always()   # 途中で失敗しても途中結果をアップロード
+        with:
+          name: doctors_nagasaki_${{ github.run_id }}
+          path: out/doctors_nagasaki.xlsx
+          retention-days: 90
