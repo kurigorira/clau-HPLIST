@@ -327,44 +327,44 @@ async def _check(args) -> int:
                 print(f"         - {p}")
             ok = False
 
-    # 3. 検索バックエンド
-    g_key, g_cse = os.getenv("GOOGLE_API_KEY", ""), os.getenv("GOOGLE_CSE_ID", "")
+    # 3. 検索バックエンド (設定済みのものを順に実試行)
+    from .url_finder import BACKENDS
+
+    key_prefixes = {"GOOGLE_API_KEY": "AIza", "SERPER_API_KEY": "", "BRAVE_API_KEY": "BSA"}
+    working = 0
+
     async with httpx.AsyncClient() as client:
-        if not g_key or not g_cse:
-            missing = " / ".join(
-                n for n, v in (("GOOGLE_API_KEY", g_key), ("GOOGLE_CSE_ID", g_cse)) if not v
-            )
-            print(f"[--]   Google Custom Search: 未設定 ({missing})")
-        else:
-            from .url_finder import _search_google
+        for name, env_vars, search_fn in BACKENDS:
+            missing = [v for v in env_vars if not os.getenv(v)]
+            if missing:
+                print(f"[--]   {name}: 未設定 ({' / '.join(missing)})")
+                continue
+
             try:
-                results = await _search_google("長崎大学病院 長崎市", client)
+                results = await search_fn("長崎大学病院 長崎市", client)
             except Exception as e:
-                results = []
-                print(f"[NG]   Google Custom Search: 接続できません ({type(e).__name__})")
+                print(f"[NG]   {name}: 接続できません ({type(e).__name__})")
+                continue
+
             if results:
-                print(f"[OK]   Google Custom Search: 動作しました (例: {results[0]})")
+                working += 1
+                print(f"[OK]   {name}: 動作しました (例: {results[0]})")
+            elif env_vars:
+                print(f"[NG]   {name}: 結果を取得できませんでした")
+                for var in env_vars:
+                    for p in _inspect_key(var, key_prefixes.get(var, "")):
+                        print(f"         - {var}: {p}")
             else:
-                print("[NG]   Google Custom Search: 結果を取得できませんでした")
-                for label, prefix in (("GOOGLE_API_KEY", "AIza"), ("GOOGLE_CSE_ID", "")):
-                    for p in _inspect_key(label, prefix):
-                        print(f"         - {label}: {p}")
-                ok = False
+                print(f"[--]   {name}: 利用不可 (ボット判定を受けています)")
 
-        from .url_finder import _search_duckduckgo
-        try:
-            ddg = await _search_duckduckgo("長崎大学病院 長崎市", client)
-        except Exception:
-            ddg = []
-        if ddg:
-            print(f"[OK]   DuckDuckGo(予備): 動作しました (例: {ddg[0]})")
-        else:
-            print("[--]   DuckDuckGo(予備): 利用不可 (ボット判定。Google の設定を推奨)")
-
-    if not (g_key and g_cse):
+    if working == 0:
+        ok = False
         print(
-            "\n検索バックエンドが1つも使えないと URL 探索は全件失敗します。\n"
-            "Google Custom Search の設定を強く推奨します。"
+            "\n使える検索バックエンドがありません。URL 探索は全件失敗します。\n"
+            "以下のいずれか1つを .env に設定してください:\n"
+            "  SERPER_API_KEY  : https://serper.dev  (キー1個のみ。無料 2,500 検索)\n"
+            "  BRAVE_API_KEY   : https://brave.com/search/api  (キー1個のみ。無料 2,000/月)\n"
+            "  GOOGLE_API_KEY + GOOGLE_CSE_ID : 検索エンジン(cx)の作成も必要"
         )
     print("\n=> " + ("すべて OK。run を実行できます。" if ok else "上記 [NG] を解消してください。"))
     return 0 if ok else 1

@@ -27,12 +27,27 @@ pip install -e ".[dev]"
 playwright install chromium   # JS レンダリングが必要なサイト用
 
 cp .env.example .env
-# .env に以下を設定:
-#   ANTHROPIC_API_KEY=sk-ant-...
-#   GOOGLE_API_KEY=...   (任意: Google Custom Search)
-#   GOOGLE_CSE_ID=...
-#   BING_SUBSCRIPTION_KEY=...  (任意: Bing Web Search の代替)
 ```
+
+`.env` に **`ANTHROPIC_API_KEY`** と、**検索バックエンドを1つ**設定します。
+
+| バックエンド | 必要なキー | 無料枠 | 備考 |
+|---|---|---|---|
+| **Serper.dev** | `SERPER_API_KEY` | 2,500 検索 | キー1個のみ。一番手軽 |
+| **Brave Search** | `BRAVE_API_KEY` | 2,000/月 | キー1個のみ |
+| Google Custom Search | `GOOGLE_API_KEY` + `GOOGLE_CSE_ID` | 100/日 | 検索エンジン(cx)の作成も必要 |
+| Bing Web Search | `BING_SUBSCRIPTION_KEY` | - | |
+
+設定した中で上のものから順に使われます。どれも未設定だと DuckDuckGo に
+フォールバックしますが、ボット判定でブロックされるため実用にはなりません。
+
+### 設定の確認
+
+```bash
+python -m hplist check --input data/
+```
+
+キーが有効か、入力ファイルを読めるかを1件ずつ検証します。`run` の前に実行してください。
 
 ## データファイルの配置
 

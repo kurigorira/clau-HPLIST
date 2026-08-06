@@ -196,6 +196,46 @@ def _parse_ddg_links(html: str) -> list[str]:
     return urls
 
 
+async def _search_serper(query: str, client: httpx.AsyncClient) -> list[str]:
+    """Serper.dev (Google 検索の代理 API)。キー1個だけで使える。"""
+    key = os.getenv("SERPER_API_KEY", "")
+    if not key:
+        return []
+    resp = await client.post(
+        "https://google.serper.dev/search",
+        headers={"X-API-KEY": key, "Content-Type": "application/json"},
+        json={"q": query, "gl": "jp", "hl": "ja", "num": 5},
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        _warn_once(
+            f"serper:{resp.status_code}",
+            f"Serper が {resp.status_code} を返しました: {resp.text[:200]}",
+        )
+        return []
+    return [r["link"] for r in resp.json().get("organic", []) if r.get("link")]
+
+
+async def _search_brave(query: str, client: httpx.AsyncClient) -> list[str]:
+    """Brave Search API。こちらもキー1個だけ。"""
+    key = os.getenv("BRAVE_API_KEY", "")
+    if not key:
+        return []
+    resp = await client.get(
+        "https://api.search.brave.com/res/v1/web/search",
+        headers={"X-Subscription-Token": key, "Accept": "application/json"},
+        params={"q": query, "country": "JP", "search_lang": "jp", "count": 5},
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        _warn_once(
+            f"brave:{resp.status_code}",
+            f"Brave Search が {resp.status_code} を返しました: {resp.text[:200]}",
+        )
+        return []
+    return [r["url"] for r in resp.json().get("web", {}).get("results", []) if r.get("url")]
+
+
 async def _search_duckduckgo(query: str, client: httpx.AsyncClient) -> list[str]:
     """DuckDuckGo の HTML 版を叩く (API キー不要のフォールバック)。"""
     # lite 版 + POST のほうがボット判定を受けにくい
@@ -230,13 +270,33 @@ async def _search_duckduckgo(query: str, client: httpx.AsyncClient) -> list[str]
     return _parse_ddg_links(resp.text)
 
 
+# 検索バックエンド: (表示名, 必要な環境変数, 関数)
+# 上から順に試し、最初に結果を返したものを採用する。
+BACKENDS: list[tuple[str, tuple[str, ...], object]] = [
+    ("Google Custom Search", ("GOOGLE_API_KEY", "GOOGLE_CSE_ID"), _search_google),
+    ("Serper.dev", ("SERPER_API_KEY",), _search_serper),
+    ("Brave Search", ("BRAVE_API_KEY",), _search_brave),
+    ("Bing Web Search", ("BING_SUBSCRIPTION_KEY",), _search_bing),
+    ("DuckDuckGo", (), _search_duckduckgo),
+]
+
+
+def configured_backends() -> list[str]:
+    """キーが設定済みのバックエンド名 (DuckDuckGo は常に利用可能扱い)。"""
+    return [
+        name
+        for name, env_vars, _ in BACKENDS
+        if env_vars and all(os.getenv(v) for v in env_vars)
+    ]
+
+
 async def find_url(
     facility: Facility, client: httpx.AsyncClient
 ) -> tuple[Optional[str], str]:
     """施設の公式 URL を探索。(url, confidence) を返す。confidence: high/medium/low"""
     for query in _build_queries(facility):
         candidates: list[str] = []
-        for search_fn in (_search_google, _search_bing, _search_duckduckgo):
+        for _name, _env, search_fn in BACKENDS:
             try:
                 results = await search_fn(query, client)
                 if results:

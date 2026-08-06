@@ -16,6 +16,11 @@ from hplist.url_finder import (
 )
 
 
+def _use_backends(monkeypatch, backends):
+    """find_url が使う検索バックエンド一覧を差し替える。"""
+    monkeypatch.setattr("hplist.url_finder.BACKENDS", backends)
+
+
 def _facility(name="長崎クリニック", address="長崎県長崎市中心町1-1"):
     return Facility(
         id="clinic_00001",
@@ -95,15 +100,10 @@ async def test_find_url_google_hit(monkeypatch):
     async def mock_google(query, client):
         return ["https://nagasaki-clinic.or.jp/"]
 
-    async def mock_bing(query, client):
+    async def mock_empty(query, client):
         return []
 
-    async def mock_ddg(query, client):
-        return []
-
-    monkeypatch.setattr("hplist.url_finder._search_google", mock_google)
-    monkeypatch.setattr("hplist.url_finder._search_bing", mock_bing)
-    monkeypatch.setattr("hplist.url_finder._search_duckduckgo", mock_ddg)
+    _use_backends(monkeypatch, [("stub", (), mock_google), ("empty", (), mock_empty)])
 
     async with httpx.AsyncClient() as client:
         url, conf = await find_url(_facility(), client)
@@ -113,18 +113,84 @@ async def test_find_url_google_hit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_serper_parses_organic_results(monkeypatch, respx_mock):
+    import httpx as _httpx
+    from hplist.url_finder import _search_serper
+
+    monkeypatch.setenv("SERPER_API_KEY", "test-key")
+    respx_mock.post("https://google.serper.dev/search").mock(
+        return_value=_httpx.Response(
+            200, json={"organic": [{"link": "https://a.or.jp/"}, {"link": "https://b.jp/"}]}
+        )
+    )
+    async with _httpx.AsyncClient() as client:
+        assert await _search_serper("q", client) == ["https://a.or.jp/", "https://b.jp/"]
+
+
+@pytest.mark.asyncio
+async def test_brave_parses_web_results(monkeypatch, respx_mock):
+    import httpx as _httpx
+    from hplist.url_finder import _search_brave
+
+    monkeypatch.setenv("BRAVE_API_KEY", "test-key")
+    respx_mock.get("https://api.search.brave.com/res/v1/web/search").mock(
+        return_value=_httpx.Response(200, json={"web": {"results": [{"url": "https://a.or.jp/"}]}})
+    )
+    async with _httpx.AsyncClient() as client:
+        assert await _search_brave("q", client) == ["https://a.or.jp/"]
+
+
+@pytest.mark.asyncio
+async def test_search_backends_skip_when_key_missing(monkeypatch):
+    import httpx as _httpx
+    from hplist.url_finder import _search_brave, _search_serper
+
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    async with _httpx.AsyncClient() as client:
+        assert await _search_serper("q", client) == []
+        assert await _search_brave("q", client) == []
+
+
+def test_configured_backends_reports_only_keyed(monkeypatch):
+    from hplist.url_finder import configured_backends
+
+    for var in ("GOOGLE_API_KEY", "GOOGLE_CSE_ID", "BRAVE_API_KEY", "BING_SUBSCRIPTION_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SERPER_API_KEY", "x")
+    assert configured_backends() == ["Serper.dev"]
+
+
+@pytest.mark.asyncio
 async def test_find_url_no_results(monkeypatch):
     import httpx
 
     async def mock_empty(query, client):
         return []
 
-    monkeypatch.setattr("hplist.url_finder._search_google", mock_empty)
-    monkeypatch.setattr("hplist.url_finder._search_bing", mock_empty)
-    monkeypatch.setattr("hplist.url_finder._search_duckduckgo", mock_empty)
+    _use_backends(monkeypatch, [("empty", (), mock_empty)])
 
     async with httpx.AsyncClient() as client:
         url, conf = await find_url(_facility(), client)
 
     assert url is None
     assert conf == "none"
+
+
+@pytest.mark.asyncio
+async def test_find_url_falls_through_to_next_backend(monkeypatch):
+    """先頭のバックエンドが落ちても次に引き継ぐ。"""
+    import httpx
+
+    async def failing(query, client):
+        raise RuntimeError("backend down")
+
+    async def working(query, client):
+        return ["https://nagasaki-clinic.or.jp/"]
+
+    _use_backends(monkeypatch, [("broken", (), failing), ("ok", (), working)])
+
+    async with httpx.AsyncClient() as client:
+        url, _ = await find_url(_facility(), client)
+
+    assert url == "https://nagasaki-clinic.or.jp/"
