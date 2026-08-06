@@ -10,7 +10,9 @@ requires-python = ">=3.11"
 dependencies = [
     "pandas>=2.2",
     "openpyxl>=3.1",
-    "xlrd>=1.2,<2.0",
+    # xlrd 2.x は .xlsx を落としたが .xls は読める (.xlsx は openpyxl 担当)。
+    # pandas は xlrd>=2.0.1 を要求する。
+    "xlrd>=2.0.1",
     "httpx>=0.27",
     "trafilatura>=1.9",
     "playwright>=1.44",

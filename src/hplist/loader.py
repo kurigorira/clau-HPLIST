@@ -39,14 +39,31 @@ def _parse_departments(raw: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _read_raw(path: Path) -> pd.DataFrame:
+def _detect_engine(path: Path) -> str:
+    """拡張子ではなく先頭バイトで形式を判定する。
+
+    自治体の配布ファイルは拡張子が中身と一致しないことがある
+    (.xls という名前の実体が xlsx、など) ため、マジックバイトを優先する。
+    """
+    with open(path, "rb") as fh:
+        head = fh.read(8)
+
+    if head.startswith(b"PK\x03\x04"):          # ZIP → xlsx
+        return "openpyxl"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):    # OLE2 → 旧 xls (BIFF)
+        return "xlrd"
+
+    # 判別できない場合は拡張子にフォールバック
     suffix = path.suffix.lower()
     if suffix == ".xlsx":
-        return pd.read_excel(path, engine="openpyxl", header=None, dtype=str)
-    elif suffix in (".xls",):
-        return pd.read_excel(path, engine="xlrd", header=None, dtype=str)
-    else:
-        raise ValueError(f"Unsupported file type: {suffix}")
+        return "openpyxl"
+    if suffix == ".xls":
+        return "xlrd"
+    raise ValueError(f"Unsupported file type: {path.name}")
+
+
+def _read_raw(path: Path) -> pd.DataFrame:
+    return pd.read_excel(path, engine=_detect_engine(path), header=None, dtype=str)
 
 
 def _detect_header_row(df: pd.DataFrame) -> int:
@@ -63,7 +80,7 @@ def load_file(path: Path, facility_type: FacilityType) -> list[Facility]:
     header_row = _detect_header_row(raw)
     df = pd.read_excel(
         path,
-        engine="openpyxl" if path.suffix.lower() == ".xlsx" else "xlrd",
+        engine=_detect_engine(path),
         header=header_row,
         dtype=str,
     )
