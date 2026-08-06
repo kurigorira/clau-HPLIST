@@ -246,27 +246,45 @@ def cmd_run(args):
 
 
 def main():
+    # 共通オプションはサブコマンドの前後どちらにも書けるよう parents で共有する。
+    # default=SUPPRESS にしておくと、指定がないときに set_defaults の値が上書きされない。
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--input", type=Path, default=argparse.SUPPRESS, metavar="DIR",
+                        help="XLS/XLSX が入ったディレクトリ (デフォルト: data/)")
+    common.add_argument("--db", type=Path, default=argparse.SUPPRESS, metavar="FILE",
+                        help="SQLite キャッシュ DB (デフォルト: hplist.db)")
+    common.add_argument("--output", type=Path, default=argparse.SUPPRESS, metavar="FILE",
+                        help="出力 Excel ファイル")
+    common.add_argument("--limit", type=int, default=argparse.SUPPRESS, metavar="N",
+                        help="処理施設数の上限 (テスト用)")
+
     parser = argparse.ArgumentParser(
         prog="hplist",
         description="長崎県医療機関 担当医師スクレイピングツール",
+        parents=[common],
     )
-    parser.add_argument("--input", type=Path, default=Path("data"), metavar="DIR",
-                        help="XLS/XLSX が入ったディレクトリ (デフォルト: data/)")
-    parser.add_argument("--db", type=Path, default=Path("hplist.db"), metavar="FILE",
-                        help="SQLite キャッシュ DB (デフォルト: hplist.db)")
-    parser.add_argument("--output", type=Path, default=Path("out/doctors_nagasaki.xlsx"),
-                        metavar="FILE", help="出力 Excel ファイル")
-    parser.add_argument("--limit", type=int, default=None, metavar="N",
-                        help="処理施設数の上限 (テスト用)")
 
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("discover-urls", help="HP URL を自動探索")
-    sub.add_parser("fetch", help="HP ページを取得")
-    sub.add_parser("extract", help="Claude API で担当医を抽出")
-    sub.add_parser("export", help="抽出結果を Excel に出力")
-    sub.add_parser("run", help="全ステップを一括実行")
+    sub.add_parser("discover-urls", parents=[common], help="HP URL を自動探索")
+    sub.add_parser("fetch", parents=[common], help="HP ページを取得")
+    sub.add_parser("extract", parents=[common], help="Claude API で担当医を抽出")
+    sub.add_parser("export", parents=[common], help="抽出結果を Excel に出力")
+    sub.add_parser("run", parents=[common], help="全ステップを一括実行")
 
     args = parser.parse_args()
+
+    # SUPPRESS のため未指定の項目は namespace に存在しない。ここで既定値を補う。
+    # (parser.set_defaults は parents で共有された action の default を書き換えてしまい、
+    #  サブコマンドより前に指定した値がサブパーサに上書きされるため使わない)
+    for key, default in (
+        ("input", Path("data")),
+        ("db", Path("hplist.db")),
+        ("output", Path("out/doctors_nagasaki.xlsx")),
+        ("limit", None),
+    ):
+        if not hasattr(args, key):
+            setattr(args, key, default)
+
     {
         "discover-urls": cmd_discover_urls,
         "fetch": cmd_fetch,
