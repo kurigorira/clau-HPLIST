@@ -19,7 +19,11 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
-load_dotenv()
+from dotenv import find_dotenv
+
+# 既定の load_dotenv() はインストール先 (site-packages) から上に辿るため、
+# 実行ディレクトリの .env を確実に読むよう usecwd を指定する。
+load_dotenv(find_dotenv(usecwd=True))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -249,9 +253,50 @@ def cmd_run(args):
     asyncio.run(_run_all(args))
 
 
+def _inspect_key(name: str, expected_prefix: str) -> list[str]:
+    """キーの値そのものは出さずに、よくある設定ミスだけを指摘する。"""
+    from dotenv import dotenv_values, find_dotenv
+
+    problems: list[str] = []
+    value = os.getenv(name, "")
+    if not value:
+        return ["未設定"]
+
+    file_values = dotenv_values(find_dotenv(usecwd=True))
+
+    if value != value.strip():
+        problems.append("前後に空白が入っています")
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        problems.append("引用符ごと読み込まれています (.env では引用符は不要)")
+    if "..." in v or v in (expected_prefix, expected_prefix + "..."):
+        problems.append(".env.example のプレースホルダのままです")
+    elif not v.startswith(expected_prefix):
+        problems.append(f"'{expected_prefix}' で始まっていません")
+
+    # シェルの環境変数は .env より優先されるため、古い値が残っていると .env を直しても効かない
+    if name in file_values and file_values[name] and file_values[name] != value:
+        problems.append(
+            "シェルの環境変数が .env の値を上書きしています "
+            f"(PowerShell で Remove-Item Env:\\{name} してから再実行)"
+        )
+
+    if not problems:
+        problems.append(f"形式は正常 (長さ {len(v)}, {expected_prefix}... で始まる)")
+    return problems
+
+
 async def _check(args) -> int:
     """設定を1件ずつ検証する。どこが原因か切り分けるための診断。"""
     ok = True
+
+    from dotenv import find_dotenv
+    env_path = find_dotenv(usecwd=True)
+    if env_path:
+        print(f"[OK]   .env: {env_path}")
+    else:
+        print("[NG]   .env が見つかりません (copy .env.example .env で作成してください)")
+        ok = False
 
     # 1. 入力ファイル
     from .loader import load_directory
@@ -277,7 +322,9 @@ async def _check(args) -> int:
             )
             print("[OK]   ANTHROPIC_API_KEY: 有効")
         except Exception as e:
-            print(f"[NG]   ANTHROPIC_API_KEY: {type(e).__name__}: {e}")
+            print(f"[NG]   ANTHROPIC_API_KEY: {type(e).__name__}")
+            for p in _inspect_key("ANTHROPIC_API_KEY", "sk-ant-"):
+                print(f"         - {p}")
             ok = False
 
     # 3. 検索バックエンド
@@ -290,15 +337,25 @@ async def _check(args) -> int:
             print(f"[--]   Google Custom Search: 未設定 ({missing})")
         else:
             from .url_finder import _search_google
-            results = await _search_google("長崎大学病院 長崎市", client)
+            try:
+                results = await _search_google("長崎大学病院 長崎市", client)
+            except Exception as e:
+                results = []
+                print(f"[NG]   Google Custom Search: 接続できません ({type(e).__name__})")
             if results:
                 print(f"[OK]   Google Custom Search: 動作しました (例: {results[0]})")
             else:
-                print("[NG]   Google Custom Search: 結果を取得できませんでした (上の警告を参照)")
+                print("[NG]   Google Custom Search: 結果を取得できませんでした")
+                for label, prefix in (("GOOGLE_API_KEY", "AIza"), ("GOOGLE_CSE_ID", "")):
+                    for p in _inspect_key(label, prefix):
+                        print(f"         - {label}: {p}")
                 ok = False
 
         from .url_finder import _search_duckduckgo
-        ddg = await _search_duckduckgo("長崎大学病院 長崎市", client)
+        try:
+            ddg = await _search_duckduckgo("長崎大学病院 長崎市", client)
+        except Exception:
+            ddg = []
         if ddg:
             print(f"[OK]   DuckDuckGo(予備): 動作しました (例: {ddg[0]})")
         else:
