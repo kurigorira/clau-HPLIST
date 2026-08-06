@@ -26,6 +26,10 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s",
     datefmt="%H:%M:%S",
 )
+# httpx はリクエストごとに INFO を出すため進捗ログが埋もれる
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 log = logging.getLogger(__name__)
 
 
@@ -245,6 +249,74 @@ def cmd_run(args):
     asyncio.run(_run_all(args))
 
 
+async def _check(args) -> int:
+    """設定を1件ずつ検証する。どこが原因か切り分けるための診断。"""
+    ok = True
+
+    # 1. 入力ファイル
+    from .loader import load_directory
+    try:
+        facilities = load_directory(args.input)
+        print(f"[OK]   入力ファイル: {len(facilities)} 施設を読み込めました ({args.input})")
+    except Exception as e:
+        print(f"[NG]   入力ファイル: {e}")
+        ok = False
+
+    # 2. Anthropic
+    key = os.getenv("ANTHROPIC_API_KEY", "")
+    if not key:
+        print("[NG]   ANTHROPIC_API_KEY: 未設定 (.env を確認してください)")
+        ok = False
+    else:
+        try:
+            import anthropic
+            anthropic.Anthropic(api_key=key).messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=4,
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            print("[OK]   ANTHROPIC_API_KEY: 有効")
+        except Exception as e:
+            print(f"[NG]   ANTHROPIC_API_KEY: {type(e).__name__}: {e}")
+            ok = False
+
+    # 3. 検索バックエンド
+    g_key, g_cse = os.getenv("GOOGLE_API_KEY", ""), os.getenv("GOOGLE_CSE_ID", "")
+    async with httpx.AsyncClient() as client:
+        if not g_key or not g_cse:
+            missing = " / ".join(
+                n for n, v in (("GOOGLE_API_KEY", g_key), ("GOOGLE_CSE_ID", g_cse)) if not v
+            )
+            print(f"[--]   Google Custom Search: 未設定 ({missing})")
+        else:
+            from .url_finder import _search_google
+            results = await _search_google("長崎大学病院 長崎市", client)
+            if results:
+                print(f"[OK]   Google Custom Search: 動作しました (例: {results[0]})")
+            else:
+                print("[NG]   Google Custom Search: 結果を取得できませんでした (上の警告を参照)")
+                ok = False
+
+        from .url_finder import _search_duckduckgo
+        ddg = await _search_duckduckgo("長崎大学病院 長崎市", client)
+        if ddg:
+            print(f"[OK]   DuckDuckGo(予備): 動作しました (例: {ddg[0]})")
+        else:
+            print("[--]   DuckDuckGo(予備): 利用不可 (ボット判定。Google の設定を推奨)")
+
+    if not (g_key and g_cse):
+        print(
+            "\n検索バックエンドが1つも使えないと URL 探索は全件失敗します。\n"
+            "Google Custom Search の設定を強く推奨します。"
+        )
+    print("\n=> " + ("すべて OK。run を実行できます。" if ok else "上記 [NG] を解消してください。"))
+    return 0 if ok else 1
+
+
+def cmd_check(args):
+    sys.exit(asyncio.run(_check(args)))
+
+
 def main():
     # 共通オプションはサブコマンドの前後どちらにも書けるよう parents で共有する。
     # default=SUPPRESS にしておくと、指定がないときに set_defaults の値が上書きされない。
@@ -270,6 +342,7 @@ def main():
     sub.add_parser("extract", parents=[common], help="Claude API で担当医を抽出")
     sub.add_parser("export", parents=[common], help="抽出結果を Excel に出力")
     sub.add_parser("run", parents=[common], help="全ステップを一括実行")
+    sub.add_parser("check", parents=[common], help="API キーや入力ファイルの設定を診断")
 
     args = parser.parse_args()
 
@@ -291,6 +364,7 @@ def main():
         "extract": cmd_extract,
         "export": cmd_export,
         "run": cmd_run,
+        "check": cmd_check,
     }[args.cmd](args)
 
 

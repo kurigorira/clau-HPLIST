@@ -7,14 +7,27 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
+from html import unescape as html_unescape
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
 from .models import Facility
+
+log = logging.getLogger(__name__)
+
+# 同じ設定ミスを施設ごとに繰り返し出さないための抑制
+_warned: set[str] = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        log.warning(message)
 
 # 公式サイトとは無関係のポータル・辞書系ドメインを除外
 _PORTAL_PATTERNS = re.compile(
@@ -48,19 +61,53 @@ def _score_url(url: str, facility_name: str) -> float:
     return min(max(score, 0.0), 1.0)
 
 
+# 法人格の接頭辞。検索語に混ざると精度が落ちるので落とす。
+_CORP_PREFIX = re.compile(
+    r"^(地方独立行政法人|独立行政法人|国立大学法人|社会福祉法人|特定医療法人|"
+    r"社会医療法人|医療法人社団|医療法人財団|一般社団法人|一般財団法人|"
+    r"公益社団法人|公益財団法人|医療法人|日本赤十字社)\s*"
+)
+
+
+def _core_name(name: str) -> str:
+    """「医療法人 厚生会 道ノ尾病院」→「道ノ尾病院」。
+
+    法人格を除いたうえで、空白区切りなら最後のトークンが施設名そのもの
+    (前は運営母体の会名) であることが多い。
+    """
+    cleaned = _CORP_PREFIX.sub("", name).strip()
+    tokens = [t for t in re.split(r"[\s　]+", cleaned) if t]
+    if len(tokens) > 1:
+        return tokens[-1]
+    return cleaned or name
+
+
 def _build_queries(facility: Facility) -> list[str]:
     name = facility.name
+    core = _core_name(name)
     city = _extract_city(facility.address)
-    queries = [f"{name} {city} 公式サイト"]
+
+    queries = [f"{core} {city}"]
+    if core != name:
+        queries.append(f"{name} {city}")
     if facility.departments:
-        queries.append(f"{name} {city} {facility.departments[0]} 外来 担当医")
-    queries.append(f"{name} {city}")
-    return queries
+        queries.append(f"{core} {city} {facility.departments[0]} 外来 担当医")
+
+    # 重複を除きつつ順序を保つ
+    seen: set[str] = set()
+    return [q for q in queries if not (q in seen or seen.add(q))]
 
 
 def _extract_city(address: str) -> str:
-    m = re.search(r"長崎県(.{2,6}[市町村])", address)
-    return m.group(1) if m else ""
+    """住所から市区町村までを取り出す (町名以下は検索語として冗長なので落とす)。"""
+    s = re.sub(r"[\s　]", "", address)
+    s = re.sub(r"^長崎県", "", s)
+
+    for pattern in (r"(.+?市)", r"(.+?郡.+?[町村])", r"(.+?[町村])"):
+        m = re.match(pattern, s)
+        if m:
+            return m.group(1)
+    return ""
 
 
 async def _search_google(query: str, client: httpx.AsyncClient) -> list[str]:
@@ -73,7 +120,25 @@ async def _search_google(query: str, client: httpx.AsyncClient) -> list[str]:
         params={"key": api_key, "cx": cse_id, "q": query, "num": 5, "lr": "lang_ja"},
         timeout=10,
     )
-    resp.raise_for_status()
+    if resp.status_code != 200:
+        # 設定ミス (cx が不正、API 未有効化など) は毎回同じ理由で失敗するので、
+        # 握りつぶさず Google が返した理由をそのまま出す。
+        detail = ""
+        try:
+            err = resp.json().get("error", {})
+            reason = ""
+            if err.get("errors"):
+                reason = err["errors"][0].get("reason", "")
+            detail = f"{err.get('message', '')} {reason}".strip()
+        except Exception:
+            detail = resp.text[:200]
+        _warn_once(
+            f"google:{resp.status_code}",
+            f"Google Custom Search が {resp.status_code} を返しました: {detail}\n"
+            f"  → GOOGLE_CSE_ID / GOOGLE_API_KEY を確認してください "
+            f"(cx が不正だと 400 になります)",
+        )
+        return []
     items = resp.json().get("items", [])
     return [item["link"] for item in items]
 
@@ -93,23 +158,76 @@ async def _search_bing(query: str, client: httpx.AsyncClient) -> list[str]:
     return [r["url"] for r in results]
 
 
+def _parse_ddg_links(html: str) -> list[str]:
+    """DuckDuckGo の結果ページから外部サイトの URL を取り出す。
+
+    結果リンクは `//duckduckgo.com/l/?uddg=<percent-encoded>` という
+    プロトコル相対のリダイレクト形式なので、uddg を復元する必要がある。
+    """
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    for m in re.finditer(r'href="([^"]+)"', html):
+        href = html_unescape(m.group(1))
+
+        if "uddg=" in href:                      # リダイレクト経由の結果リンク
+            qs = parse_qs(urlparse(href if "//" not in href[:2] else "https:" + href).query)
+            target = (qs.get("uddg") or [""])[0]
+            if not target:
+                continue
+            url = unquote(target)
+        elif href.startswith("http"):            # 稀に直リンクのことがある
+            url = href
+        else:
+            continue
+
+        host = urlparse(url).netloc.lower()
+        if not host or "duckduckgo.com" in host:
+            continue
+        if _PORTAL_PATTERNS.search(url):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        urls.append(url)
+        if len(urls) >= 5:
+            break
+
+    return urls
+
+
 async def _search_duckduckgo(query: str, client: httpx.AsyncClient) -> list[str]:
-    """DuckDuckGo の HTML 検索結果からリンクを抽出 (フォールバック)。"""
-    resp = await client.get(
-        "https://html.duckduckgo.com/html/",
-        params={"q": query},
-        headers={"User-Agent": "Mozilla/5.0 (compatible; hplist/0.1; +research)"},
+    """DuckDuckGo の HTML 版を叩く (API キー不要のフォールバック)。"""
+    # lite 版 + POST のほうがボット判定を受けにくい
+    resp = await client.post(
+        "https://lite.duckduckgo.com/lite/",
+        data={"q": query},
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "ja,en-US;q=0.9",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
         timeout=15,
         follow_redirects=True,
     )
-    urls: list[str] = []
-    for m in re.finditer(r'<a[^>]+href="(https?://[^"]+)"', resp.text):
-        url = m.group(1)
-        if not _PORTAL_PATTERNS.search(url):
-            urls.append(url)
-        if len(urls) >= 5:
-            break
-    return urls
+
+    # 202 は結果ではなくボット判定チャレンジ。無言で 0 件にすると原因が見えない。
+    if resp.status_code == 202 or "anomaly" in resp.text[:2000].lower():
+        _warn_once(
+            "ddg:blocked",
+            "DuckDuckGo にボット判定でブロックされました (202)。"
+            "URL 探索の成功率が大きく下がります。\n"
+            "  → GOOGLE_API_KEY / GOOGLE_CSE_ID の設定を推奨します",
+        )
+        return []
+    if resp.status_code != 200:
+        return []
+
+    return _parse_ddg_links(resp.text)
 
 
 async def find_url(
